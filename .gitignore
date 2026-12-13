@@ -1,0 +1,13 @@
+LauncherWindows.exe
+*.zip
+*.mp4
+*.log
+*.dmp
+*.pdb
+autounattend.xml
+unattend.xml
+undo.json*
+ram-baseline.json*
+.env
+work/
+outputs/
