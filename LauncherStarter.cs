@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Diagnostics;
 using System.IO;
 using System.Windows.Forms;
@@ -14,7 +14,10 @@ internal static class LauncherStarter
             if (!File.Exists(script))
                 throw new FileNotFoundException("Extraia todos os arquivos do pacote antes de abrir.", script);
 
-            var engine = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+            var system = Environment.SystemDirectory;
+            if (Environment.Is64BitOperatingSystem && !Environment.Is64BitProcess)
+                system = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Sysnative");
+            var engine = Path.Combine(system, @"WindowsPowerShell\v1.0\powershell.exe");
             var info = new ProcessStartInfo(engine)
             {
                 Arguments = "-NoLogo -NoProfile -STA -ExecutionPolicy RemoteSigned -File \"" + script + "\"",

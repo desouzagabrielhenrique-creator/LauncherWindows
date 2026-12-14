@@ -1,4 +1,4 @@
-function Get-OemDriverLink([string]$Manufacturer) {
+﻿function Get-OemDriverLink([string]$Manufacturer) {
     switch -Regex ($Manufacturer) {
         'Dell' {return 'https://www.dell.com/support/home/'}
         'Lenovo' {return 'https://pcsupport.lenovo.com/'}
@@ -19,7 +19,7 @@ function Get-RamSample {
     [pscustomobject]@{
         Time=[DateTime]::UtcNow.ToString('o')
         Boot=([DateTime]$os.LastBootUpTime).ToUniversalTime().ToString('o')
-        UptimeMinutes=[int]([DateTime]::Now-([DateTime]$os.LastBootUpTime)).TotalMinutes
+        UptimeMinutes=[int][Math]::Floor([Math]::Max(0,([DateTime]::Now-([DateTime]$os.LastBootUpTime)).TotalMinutes))
         TotalKiB=$total
         AvailableKiB=$available
         UsedKiB=$total-$available
@@ -45,6 +45,18 @@ function Save-RamBaseline($Sample,[string]$Path) {
 }
 
 function Read-RamBaseline([string]$Path) {
-    if(Test-Path -LiteralPath $Path){ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($Path))}
+    if(!(Test-Path -LiteralPath $Path)){return}
+    try{
+        $sample=ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($Path))
+        $time=[DateTimeOffset]::Parse([string]$sample.Time)
+        $boot=[DateTimeOffset]::Parse([string]$sample.Boot)
+        if($sample.TotalKiB -le 0 -or $null -eq $sample.AvailableKiB -or $null -eq $sample.UsedKiB -or
+            $sample.AvailableKiB -lt 0 -or $sample.UsedKiB -lt 0 -or
+            ([long]$sample.AvailableKiB + [long]$sample.UsedKiB) -ne [long]$sample.TotalKiB -or
+            $null -eq $sample.UptimeMinutes -or $sample.UptimeMinutes -lt 0 -or $time -lt $boot){
+            throw 'Medição inconsistente.'
+        }
+    }catch{throw 'A referência de RAM está inválida. Use Salvar referência para registrar outra.'}
+    $sample
 }
 

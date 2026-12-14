@@ -7,13 +7,43 @@ Assistente portátil, em português, para configurar um Windows 11 já instalado
 1. Selecione desktop ou notebook e indique o uso principal. O aplicativo tenta detectar CPU, RAM, GPU e bateria na própria máquina.
 2. Abra **Otimização** para marcar os itens na mesma tela, ou clique em **Marcar recomendações** para revisar uma seleção sugerida. A lista mostra o valor que será aplicado. Dê dois cliques em uma linha para personalizar o valor na aba de origem. Clique em **Executar selecionados** para rodar o lote. Se houver limpeza, o launcher mostra quantos arquivos encontrou e pede confirmação antes de alterar o sistema.
 3. Use **Instalar apps** para instalar o catálogo ou um ID exato do WinGet. Em **Excluir apps**, pesquise e selecione os itens na tabela. Confira a origem e o estado antes de confirmar. A lista inclui programas desktop registrados no Windows e apps Store/MSIX do perfil em execução. Apps portáteis sem registro e pacotes de outros perfis podem não aparecer. Use o modo avançado para liberar os itens marcados como **Modo avançado** durante a sessão atual. A confirmação de remoção continua necessária. Pacotes não removíveis, componentes essenciais e dependências sem desinstalador continuam bloqueados. Remover um item em modo avançado pode impedir que outros apps abram. A reinstalação depende do pacote original.
-4. Use **Desfazer ajustes** para restaurar configurações registradas pelo programa. A desinstalação de um aplicativo tem seu próprio fluxo e não faz parte da reversão. Use a aba Adicionar apps para reinstalá-lo se necessário.
+4. Use **Desfazer ajustes** para restaurar configurações registradas pelo programa. A desinstalação de um aplicativo tem seu próprio fluxo e não faz parte da reversão. Use a aba **Instalar apps** para reinstalá-lo se necessário.
+
+## Correções da v14
+
+- A busca de aplicativos e as etapas longas da limpeza executam em segundo plano e mostram o progresso. Uma falha ao montar a prévia da limpeza permite que os outros ajustes do lote continuem.
+- A limpeza compara o identificador do arquivo no disco, o tamanho e as datas antes de excluir. Um arquivo substituído no mesmo caminho ou modificado depois da prévia fica de fora. [Microsoft Learn — identidade de arquivo no Windows](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/ns-fileapi-by_handle_file_information)
+- Energia dispensa uma cópia quando os temporizadores já têm os valores pedidos. Se o Windows gravar um temporizador antes de retornar erro, o launcher verifica o valor e tenta restaurá-lo.
+- O inicializador procura o PowerShell nativo mesmo quando aberto por um processo de 32 bits. Atalhos exibem falhas no log e o botão DISM/SFC mantém uma execução de reparo por janela do launcher. [Microsoft Learn — redirecionamento de arquivos de 32 bits](https://learn.microsoft.com/en-us/windows/win32/winprog64/file-system-redirector)
+
+## Correções da v13
+
+- A fila de desinstalação reconfirma cada aplicativo antes de executar. Se a instalação mudar durante a fila, o launcher pula aquele item e continua.
+- Desfazer preserva também valores intermediários restaurados manualmente. Um conflito retira de uma vez o histórico daquele ajuste.
+- Ao voltar para uma opção de energia usada anteriormente, o launcher pode reativar a cópia registrada e voltar ao plano escolhido manualmente se você desfizer.
+- Revisar recomendações preserva os valores personalizados. Use **Marcar recomendações** para preencher as sugestões. A janela se ajusta à área de trabalho disponível.
+- Se uma etapa da política **avisar antes do download** falhar, o launcher tenta reverter as alterações dessa tentativa e informa pendências. A política usa os valores de notificação e atualização automática descritos pela Microsoft. [Documentação do Windows Update](https://learn.microsoft.com/en-us/windows/deployment/update/waas-wu-settings#configuring-automatic-updates-by-editing-the-registry)
+- Históricos de reversão inválidos são preservados. Uma referência de RAM inválida pode ser substituída pela interface.
+
+## Correções da v12
+
+- **Desfazer ajustes** preserva valores alterados manualmente, retira da fila o histórico daquele ajuste e continua com os outros itens. O resumo informa o que foi preservado e quais falhas ainda permitem nova tentativa.
+- Reaplicar a mesma opção de energia enquanto o plano do launcher está ativo reaproveita o plano e grava só os temporizadores que mudaram. Trocar a base substitui a cópia ativa do launcher e mantém o registro do plano anterior para a reversão.
+
+## Correções da v11
+
+- O lote registra falhas por etapa e executa os outros itens selecionados.
+- Uma falha ao configurar energia restaura o plano anterior e remove a cópia incompleta, quando o Windows permite.
+- Desfazer preserva ajustes que mudaram externamente e continua revertendo os demais.
+- A troca de perfil atualiza a disponibilidade dos temporizadores na bateria.
+- A desinstalação confere se a entrada e sua versão ainda correspondem à seleção. Nomes ambíguos são encaminhados para Apps instalados do Windows. O inventário é atualizado depois do lote.
+- A limpeza usa o mesmo arquivo aberto para validar o caminho, o tamanho e as datas antes de excluir. Arquivos em uso, alterados ou redirecionados são ignorados.
 
 ## Ajustes disponíveis
 
 A aba **Otimização** reúne plano de energia, tela, suspensão, Modo de Jogo, captura, aparência, ponteiro, Widgets, recentes, busca web, limpeza e políticas locais. A instalação e a remoção de apps, DISM/SFC, drivers e medição continuam em seus próprios fluxos.
 
-- **Energia**, **Tela** e **Suspensão**. Planos de energia e tempos separados para tomada e bateria quando o perfil é notebook. Zero significa nunca. Os ajustes criam um plano separado e registram o plano anterior.
+- **Energia**, **Tela** e **Suspensão**. Planos de energia e tempos separados para tomada e bateria quando o perfil é notebook. Zero significa nunca. Na primeira alteração, o launcher cria um plano separado e registra o plano anterior.
 - **Jogos**. Modo de Jogo e preferência de captura da Xbox Game Bar.
 - **Visual**. Animações da barra de tarefas e transparência. Pode ser preciso sair da conta e entrar novamente.
 - **Mouse**. Aceleração do ponteiro, com restauração dos valores originais.

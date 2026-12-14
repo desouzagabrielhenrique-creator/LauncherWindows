@@ -1,4 +1,56 @@
-﻿function Get-LauncherTextHeight($Control,[int]$Width) {
+﻿function Invoke-LauncherOperation($Owner,[string]$Title,[string]$ScriptFile,[string]$Command,[hashtable]$Parameters=@{}) {
+    $runspace=[runspacefactory]::CreateRunspace()
+    $worker=[powershell]::Create()
+    $dialog=New-Object Windows.Forms.Form
+    $poll=New-Object Windows.Forms.Timer
+    try{
+        $runspace.ApartmentState='STA'
+        $runspace.ThreadOptions='ReuseThread'
+        $runspace.Open()
+        $worker.Runspace=$runspace
+        $null=$worker.AddScript({
+            param($File,$Command,$Parameters)
+            $ErrorActionPreference='Stop'
+            . $File
+            & $Command @Parameters
+        }).AddArgument($ScriptFile).AddArgument($Command).AddArgument($Parameters)
+
+        $dialog.Text=$Title
+        $dialog.StartPosition='CenterParent'
+        $dialog.FormBorderStyle='FixedDialog'
+        $dialog.ShowInTaskbar=$false
+        $dialog.ControlBox=$false
+        $dialog.ClientSize=[Drawing.Size]::new(360,75)
+        $bar=New-Object Windows.Forms.ProgressBar
+        $bar.SetBounds(16,22,328,25)
+        $bar.Style='Marquee'
+        $dialog.Controls.Add($bar)
+
+        $job=$worker.BeginInvoke()
+        if(!$job.IsCompleted){
+            $dialog.Add_FormClosing({
+                param($sender,$eventArgs)
+                if(!$job.IsCompleted){$eventArgs.Cancel=$true}
+            })
+            $poll.Interval=100
+            $poll.Add_Tick({if($job.IsCompleted){$dialog.Close()}})
+            $poll.Start()
+            [void]$dialog.ShowDialog($Owner)
+        }
+        $result=$worker.EndInvoke($job)
+        [pscustomobject]@{
+            Items=@(foreach($item in $result){$item})
+            Warnings=@(foreach($warning in $worker.Streams.Warning){$warning.Message})
+        }
+    }finally{
+        $poll.Dispose()
+        $dialog.Dispose()
+        $worker.Dispose()
+        $runspace.Dispose()
+    }
+}
+
+function Get-LauncherTextHeight($Control,[int]$Width) {
     if(!$Control.Text){return 0}
     $inset=if($Control -is [Windows.Forms.CheckBox]){25}elseif($Control -is [Windows.Forms.Button]){18}else{4}
     $space=[Drawing.Size]::new([Math]::Max(24,$Width-$inset),4096)

@@ -35,7 +35,27 @@ function Set-OptimizationPolicy([string]$Id,[string]$Edition,[int]$Build,[bool]$
     if(!$policy -or (Get-PolicyState $policy $Edition $Build $Notebook) -ne 'Available'){
         throw 'Política indisponível para o perfil ou a edição selecionada.'
     }
-    Set-Preference $policy.Id $policy.Value
-    if($policy.Id -eq 'PolicyUpdateNotify'){Set-Preference 'AutoUpdateEnabled' 0}
+    if($policy.Id -ne 'PolicyUpdateNotify'){
+        Set-Preference $policy.Id $policy.Value
+        return
+    }
+    $before=@(Read-Undo).Count
+    try{
+        Set-Preference $policy.Id $policy.Value
+        Set-Preference 'AutoUpdateEnabled' 0
+    }catch{
+        $original=$_.Exception.Message
+        $entries=New-Object 'System.Collections.Generic.List[object]'
+        foreach($entry in (Read-Undo)){$entries.Add($entry)}
+        $issues=@(for($i=$entries.Count-1;$i -ge $before;$i--){
+            try{
+                Undo-LauncherEntry $entries[$i]
+                $entries.RemoveAt($i)
+                Save-Undo -Entries ($entries.ToArray())
+            }catch{$_.Exception.Message}
+        })
+        if($issues.Count){throw "$original A reversão do Windows Update ficou pendente. $($issues -join ' ')"}
+        throw "$original As alterações desta tentativa foram revertidas."
+    }
 }
 

@@ -46,24 +46,42 @@ function Get-ActivePlan {
 }
 
 function Read-Undo {
-    if (Test-Path -LiteralPath $script:Journal) {
-        foreach ($entry in (ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($script:Journal)))) { if ($null -ne $entry) { $entry } }
+    if (!(Test-Path -LiteralPath $script:Journal)) { return }
+    try {
+        $json=[IO.File]::ReadAllText($script:Journal).Trim()
+        if($json -notmatch '^[\[{]'){throw 'Formato inesperado.'}
+        $entries=ConvertFrom-Json -InputObject $json
+        foreach($entry in $entries){
+            if($null -eq $entry -or $entry -isnot [pscustomobject]){throw 'Entrada inválida.'}
+        }
+    } catch {
+        throw "Não foi possível ler o histórico em $script:Journal. Preserve esse arquivo e a cópia .previous, se existir. $($_.Exception.Message)"
     }
+    $entries
 }
 
 function Save-Undo([object[]]$Entries) {
     $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $script:Journal))
-    $tmp = $script:Journal + '.' + $PID + '.tmp'
-    [IO.File]::WriteAllText($tmp, (ConvertTo-Json -InputObject $Entries -Depth 6))
-    if ([IO.File]::Exists($script:Journal)) { [IO.File]::Replace($tmp, $script:Journal, ($script:Journal + ".previous")) }
-    else { [IO.File]::Move($tmp, $script:Journal) }
+    $tmp = $script:Journal + '.' + [guid]::NewGuid().ToString() + '.tmp'
+    try {
+        [IO.File]::WriteAllText($tmp, (ConvertTo-Json -InputObject $Entries -Depth 6))
+        if ([IO.File]::Exists($script:Journal)) { [IO.File]::Replace($tmp, $script:Journal, ($script:Journal + ".previous")) }
+        else { [IO.File]::Move($tmp, $script:Journal) }
+    } finally {
+        Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue
+    }
 }
 
-function Get-Preference($Key) {
+function Get-Preference($Key,[switch]$ForUndo) {
     $path,$name = $RegistryOptions[$Key]
-    $item = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
-    if ($item -and $item.GetValueNames() -contains $name) {
-        if ($item.GetValueKind($name) -ne 'DWord') { throw "Tipo inesperado para $name." }
+    if(!$path -or !$name){throw 'Preferência desconhecida.'}
+    try {$item=Get-Item -LiteralPath $path -ErrorAction Stop}
+    catch [System.Management.Automation.ItemNotFoundException] {return $null}
+    if ($item.GetValueNames() -contains $name) {
+        if ($item.GetValueKind($name) -ne 'DWord') {
+            if($ForUndo){Stop-LauncherUndoConflict "$name está com outro tipo de valor e foi preservado."}
+            throw "Tipo inesperado para $name."
+        }
         return $item.GetValue($name)
     }
     $null
@@ -79,21 +97,116 @@ function Set-Preference($Key, [int]$Value) {
     if ((Get-Preference $Key) -ne $Value) { throw "Não foi possível verificar $name." }
 }
 
+function Get-LauncherTimer([string]$Plan,[string]$Key) {
+    if(!('LauncherWindows.PowerTimers' -as [type])){Add-Type -Path (Join-Path $PSScriptRoot 'PowerTimers.cs')}
+    $mode,$group,$setting=$Key -split ':'
+    $ids=@{
+        SUB_VIDEO='7516b95f-f776-4464-8c53-06167f40cc99'
+        VIDEOIDLE='3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e'
+        SUB_SLEEP='238c9fa8-0aad-41ed-83f4-97be242c8f20'
+        STANDBYIDLE='29f6c1db-86da-48c5-9fdb-f2b67b1f44da'
+    }
+    [LauncherWindows.PowerTimers]::Read([guid]$Plan,[guid]$ids[$group],[guid]$ids[$setting],($mode -eq 'dc'))
+}
+function Set-LauncherTimer([string]$Plan,[string]$Key,[long]$Seconds) {
+    $mode,$group,$setting=$Key -split ':'
+    $null=Call-Power @(('/set'+$mode+'valueindex'),$Plan,$group,$setting,$Seconds.ToString())
+}
+function Update-LauncherTimers([string]$Plan,[hashtable]$Timers,[string]$PreviousActive=$Plan) {
+    $previous=[ordered]@{}
+    foreach($key in $Timers.Keys){
+        $value=Get-LauncherTimer $Plan $key
+        if($value -ne ([long]$Timers[$key]*60)){$previous[$key]=$value}
+    }
+    if(!$previous.Count -and $Plan -eq $PreviousActive){return}
+    $written=New-Object 'System.Collections.Generic.List[string]'
+    try{
+        foreach($key in $previous.Keys){
+            $written.Add($key)
+            Set-LauncherTimer $Plan $key ([long]$Timers[$key]*60)
+        }
+        $null=Call-Power @('/setactive',$Plan)
+        if((Get-ActivePlan) -ne $Plan){throw 'O plano de energia não ficou ativo.'}
+    }catch{
+        $original=$_.Exception.Message
+        $rollbackIssues=@(foreach($key in $written){
+            try{
+                if((Get-LauncherTimer $Plan $key) -ne $previous[$key]){
+                    Set-LauncherTimer $Plan $key $previous[$key]
+                }
+            }catch{$_.Exception.Message}
+        })
+        try{$null=Call-Power @('/setactive',$PreviousActive)}
+        catch{$rollbackIssues+=$_.Exception.Message}
+        if($rollbackIssues.Count){throw "$original A reversão do plano ficou pendente. $($rollbackIssues -join ' ')"}
+        throw $original
+    }
+}
 function Set-LauncherPlan($Plan, [hashtable]$Timers) {
     $old = Get-ActivePlan
     $source = if ($Plan -eq 'Manter plano atual') { $old } else { $Plans[$Plan] }
     if (!$source) { throw 'Plano inválido.' }
-    $new = [guid]::NewGuid().ToString()
-    Save-Undo (@(Read-Undo) + @{Type='Power'; Old=$old; New=$new})
-    $null = Call-Power @('/duplicatescheme',$source,$new)
-    $null = Call-Power @('/changename',$new,'Launcher Windows - ajustes')
-    foreach ($key in $Timers.Keys) {
-        $mode,$sub,$setting = $key -split ':'
-        $seconds = ([int]$Timers[$key] * 60).ToString()
-        $null = Call-Power @(('/set' + $mode + 'valueindex'), $new,$sub,$setting,$seconds)
+    $undoBefore=@(Read-Undo)
+    $ownerIndex=-1
+    for($i=$undoBefore.Count-1;$i -ge 0;$i--){
+        if($undoBefore[$i].Type -eq 'Power' -and $undoBefore[$i].New -eq $old){$ownerIndex=$i;break}
     }
-    $null = Call-Power @('/setactive',$new)
-    if ((Get-ActivePlan) -ne $new) { throw 'O plano de energia não ficou ativo.' }
+    if($ownerIndex -ge 0){
+        $owner=$undoBefore[$ownerIndex]
+        if($Plan -eq 'Manter plano atual' -or $owner.Base -eq $source){
+            Update-LauncherTimers $old $Timers
+            return
+        }
+    }elseif($source -eq $old){
+        $differs=$false
+        foreach($key in $Timers.Keys){
+            if((Get-LauncherTimer $old $key) -ne ([long]$Timers[$key]*60)){$differs=$true;break}
+        }
+        if(!$differs){return}
+    }
+    if($ownerIndex -lt 0 -and $Plan -ne 'Manter plano atual'){
+        $available=Call-Power @('/list')
+        for($i=$undoBefore.Count-1;$i -ge 0;$i--){
+            $candidate=$undoBefore[$i]
+            if($candidate.Type -ne 'Power' -or $candidate.Base -ne $source -or !$candidate.New -or
+                $available -notmatch [regex]::Escape($candidate.New)){continue}
+            $originalFallback=$candidate.Old
+            $candidate.Old=$old
+            Save-Undo $undoBefore
+            try{Update-LauncherTimers $candidate.New $Timers $old}
+            catch{
+                if((Get-ActivePlan) -eq $old){$candidate.Old=$originalFallback;Save-Undo $undoBefore}
+                throw
+            }
+            return
+        }
+    }
+
+    $new = [guid]::NewGuid().ToString()
+    $undoEntry=@{Type='Power';Old=$old;New=$new;Base=$source}
+    Save-Undo ($undoBefore+$undoEntry)
+    try {
+        $null=Call-Power @('/duplicatescheme',$source,$new)
+        $null=Call-Power @('/changename',$new,'Launcher Windows - ajustes')
+        foreach($key in $Timers.Keys){Set-LauncherTimer $new $key ([long]$Timers[$key]*60)}
+        $null=Call-Power @('/setactive',$new)
+        if((Get-ActivePlan) -ne $new){throw 'O plano de energia não ficou ativo.'}
+        if($ownerIndex -ge 0){
+            $undoEntry.Old=$owner.Old
+            $undoEntry.Superseded=@($owner.Superseded | Where-Object {$_}) + @($old)
+            $compacted=@(for($i=0;$i -lt $undoBefore.Count;$i++){if($i -ne $ownerIndex){$undoBefore[$i]}})
+            Save-Undo ($compacted+$undoEntry)
+        }
+    }catch{
+        $original=$_.Exception.Message
+        try{Restore-LauncherPlan @{New=$new;Old=$old};Save-Undo $undoBefore}
+        catch{throw "$original Reversão automática pendente: $($_.Exception.Message)"}
+        throw $original
+    }
+    if($ownerIndex -ge 0){
+        try{Remove-LauncherSchemes $undoEntry.Superseded}
+        catch{Write-Warning 'O plano novo está ativo. Uma cópia antiga ainda pode ser removida por Desfazer ajustes.'}
+    }
 }
 
 function Initialize-MouseApi {
@@ -158,36 +271,106 @@ function Set-LauncherMemoryCompression([bool]$Enabled) {
     if((Get-LauncherMemoryCompression) -ne $Enabled){throw 'A alteração da compressão não foi confirmada.'}
 }
 
-function Undo-LauncherChanges {
-    $items = @(Read-Undo)
-    for ($i=$items.Count-1; $i -ge 0; $i--) {
-        $entry = $items[$i]
+function Restore-LauncherPlan($Entry) {
+    $new=([guid]$Entry.New).ToString()
+    $previous=([guid]$Entry.Old).ToString()
+    if($previous -eq $new){throw 'Identificadores de plano inconsistentes.'}
+    if((Get-ActivePlan) -eq $new){
+        if((Call-Power @('/list')) -notmatch [regex]::Escape($previous)){
+            throw 'O plano anterior foi removido. Escolha outro plano nas Opções de Energia e tente Desfazer novamente.'
+        }
+        $null=Call-Power @('/setactive',$previous)
+        if((Get-ActivePlan) -ne $previous){throw 'O plano anterior não ficou ativo.'}
+    }
+    Remove-LauncherSchemes (@($new)+@($Entry.Superseded | Where-Object {$_}))
+}
+function Remove-LauncherSchemes([string[]]$PlansToRemove) {
+    $list=Call-Power @('/list')
+    $active=Get-ActivePlan
+    foreach($id in ($PlansToRemove | Select-Object -Unique)){
+        $guid=([guid]$id).ToString()
+        if($guid -ne $active -and $list -match [regex]::Escape($guid)){$null=Call-Power @('/delete',$guid)}
+    }
+}
+function Stop-LauncherUndoConflict([string]$Message) {
+    $error=[InvalidOperationException]::new($Message)
+    $error.Data['LauncherUndoConflict']=$true
+    throw $error
+}
+function Undo-LauncherEntry($entry,[bool]$OlderPending=$false) {
         if ($entry.Type -eq 'Preference' -and $RegistryOptions.ContainsKey($entry.Key)) {
-            $current = Get-Preference $entry.Key
+            $current = Get-Preference $entry.Key -ForUndo
             $path,$name = $RegistryOptions[$entry.Key]
+            if ($OlderPending -and $current -eq $entry.Old) {
+                Stop-LauncherUndoConflict "$name já está no valor anterior. O valor atual foi preservado."
+            }
             if ($current -ne $entry.Old) {
-                if ($current -ne $entry.New) { throw "$name foi alterado fora do launcher. Esse ajuste foi preservado." }
+                if ($current -ne $entry.New) { Stop-LauncherUndoConflict "$name foi alterado fora do launcher e foi preservado." }
                 if ($null -eq $entry.Old) { Remove-ItemProperty -LiteralPath $path -Name $name }
                 else { Set-ItemProperty -LiteralPath $path -Name $name -Value ([int]$entry.Old) }
             }
         } elseif ($entry.Type -eq 'MemoryCompression') {
             $current=Get-LauncherMemoryCompression
+            if($OlderPending -and $current -eq [bool]$entry.Old){
+                Stop-LauncherUndoConflict 'A compressão de memória já está no valor anterior. O valor atual foi preservado.'
+            }
             if($current -ne [bool]$entry.Old){Write-LauncherMemoryCompression ([bool]$entry.Old)}
         } elseif ($entry.Type -eq 'Mouse') {
             $current=@(Get-MouseSettings) -join ','
+            if($OlderPending -and $current -eq ($entry.Old -join ',')){
+                Stop-LauncherUndoConflict 'O mouse já está no valor anterior. O ajuste atual foi preservado.'
+            }
             if($current -ne ($entry.Old -join ',')){
-                if($current -ne ($entry.New -join ',')){throw 'O ajuste do mouse foi modificado fora do launcher e foi preservado.'}
+                if($current -ne ($entry.New -join ',')){Stop-LauncherUndoConflict 'O ajuste do mouse foi modificado fora do launcher e foi preservado.'}
                 Write-MouseSettings ([int[]]$entry.Old)
             }
         } elseif ($entry.Type -eq 'Power') {
-            $new = ([guid]$entry.New).ToString()
-            $previous = ([guid]$entry.Old).ToString()
-            if ((Get-ActivePlan) -eq $new) { $null = Call-Power @('/setactive',$previous) }
-            if ((Call-Power @('/list')) -match [regex]::Escape($new)) { $null = Call-Power @('/delete',$new) }
-        } else { throw 'Entrada de reversão inválida.' }
-        $remaining = if ($i -gt 0) { @($items[0..($i-1)]) } else { @() }
-        Save-Undo -Entries $remaining
+            Restore-LauncherPlan $entry
+        }else{throw 'Entrada de reversão inválida.'}
+}
+function Get-UndoTarget($Entry) {
+    if($Entry.Type -eq 'Preference'){return "Preference/$($Entry.Key)"}
+    [string]$Entry.Type
+}
+function Undo-LauncherChanges {
+    $entries=New-Object 'System.Collections.Generic.List[object]'
+    foreach($entry in (Read-Undo)){$entries.Add($entry)}
+    $blocked=@{}
+    $reverted=@{}
+    $issues=New-Object 'System.Collections.Generic.List[string]'
+    $conflicts=New-Object 'System.Collections.Generic.List[string]'
+    $restored=0
+    for($i=$entries.Count-1;$i -ge 0;$i--){
+        $entry=$entries[$i]
+        $target=Get-UndoTarget $entry
+        if($blocked.ContainsKey($target)){continue}
+        $olderPending=$false
+        if(!$reverted.ContainsKey($target)){
+            for($j=$i-1;$j -ge 0;$j--){
+                if((Get-UndoTarget $entries[$j]) -eq $target){$olderPending=$true;break}
+            }
+        }
+        try{
+            Undo-LauncherEntry $entry $olderPending
+            $reverted[$target]=$true
+            $restored++
+        }
+        catch{
+            if(!$_.Exception.Data['LauncherUndoConflict']){
+                $blocked[$target]=$true
+                $issues.Add($_.Exception.Message)
+                continue
+            }
+            $conflicts.Add($_.Exception.Message)
+            # Remove the entire chain in one journal write.
+            for($j=$i-1;$j -ge 0;$j--){
+                if((Get-UndoTarget $entries[$j]) -eq $target){$entries.RemoveAt($j);$i--}
+            }
+        }
+        $entries.RemoveAt($i)
+        Save-Undo -Entries ($entries.ToArray())
     }
+    [pscustomobject]@{Restored=$restored;Conflicts=$conflicts.ToArray();Errors=$issues.ToArray()}
 }
 
 function Test-PackageId([string]$Id) {

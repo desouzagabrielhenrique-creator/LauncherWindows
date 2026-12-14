@@ -22,10 +22,13 @@ function Get-CleanupRoot([string]$Category) {
 }
 
 function Get-CleanupPreview([string[]]$Categories) {
-    foreach($category in $Categories){
+    if(!('LauncherWindows.CleanupFile' -as [type])){
+        Add-Type -Path (Join-Path $PSScriptRoot 'CleanupFile.cs')
+    }
+    foreach($category in ($Categories | Select-Object -Unique)){
         $root=Get-CleanupRoot $category
         if(!(Test-CleanupDirectory $root)){continue}
-        $cutoff=[DateTime]::UtcNow.AddDays(-$CleanupOptions[$category].Days)
+        $cutoff=[DateTime]::UtcNow.AddDays(-$CleanupOptions[$category].Days).ToFileTimeUtc()
         $queue=New-Object 'System.Collections.Generic.Queue[string]'
         $queue.Enqueue($root)
         while($queue.Count){
@@ -34,8 +37,10 @@ function Get-CleanupPreview([string[]]$Categories) {
             foreach($item in (Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue)){
                 if($item.Attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Offline)){continue}
                 if($item.PSIsContainer){$queue.Enqueue($item.FullName);continue}
-                if($item.LastWriteTimeUtc -ge $cutoff){continue}
-                [pscustomobject]@{Category=$category;Path=$item.FullName;Bytes=$item.Length;Stamp=$item.LastWriteTimeUtc.Ticks}
+                if($item.LastWriteTimeUtc.ToFileTimeUtc() -ge $cutoff){continue}
+                $snapshot=[LauncherWindows.CleanupFile]::Inspect($item.FullName)
+                if(!$snapshot -or $snapshot.Stamp -le 0 -or $snapshot.Stamp -ge $cutoff){continue}
+                [pscustomobject]@{Category=$category;Path=$item.FullName;Bytes=$snapshot.Bytes;Snapshot=$snapshot}
             }
         }
     }
@@ -43,20 +48,22 @@ function Get-CleanupPreview([string[]]$Categories) {
 
 function Invoke-SelectedCleanup([object[]]$Preview) {
     $removed=0; $skipped=0; $bytes=[long]0
+    if(!$Preview.Count){return [pscustomobject]@{Removed=0;Skipped=0;Bytes=[long]0}}
+    if(!('LauncherWindows.CleanupFile' -as [type])){
+        Add-Type -Path (Join-Path $PSScriptRoot 'CleanupFile.cs')
+    }
+    $roots=@{}
     foreach($entry in $Preview){
         try {
-            $root=Get-CleanupRoot $entry.Category
+            if(!$roots.ContainsKey($entry.Category)){$roots[$entry.Category]=Get-CleanupRoot $entry.Category}
+            $root=$roots[$entry.Category]
             $path=[IO.Path]::GetFullPath($entry.Path)
-            if(!$path.StartsWith(($root+'\'),[StringComparison]::OrdinalIgnoreCase)){throw 'Fora da pasta selecionada.'}
+            if(!$path.StartsWith(($root+'\'),[StringComparison]::Ordinal)){throw 'Fora da pasta selecionada.'}
             $parent=[IO.Path]::GetDirectoryName($path)
             if(!(Test-CleanupDirectory $parent)){throw 'Pasta não disponível ou redirecionada.'}
-            $file=Get-Item -LiteralPath $path -Force -ErrorAction Stop
-            if($file.PSIsContainer -or ($file.Attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Offline)) -or
-                $file.LastWriteTimeUtc.Ticks -ne $entry.Stamp -or $file.Length -ne $entry.Bytes){
-                throw 'Arquivo alterado desde a prévia.'
-            }
-            Remove-Item -LiteralPath $file.FullName -Force -ErrorAction Stop
-            $removed++; $bytes+=$entry.Bytes
+            if([LauncherWindows.CleanupFile]::DeleteIfUnchanged($path,$entry.Snapshot)){
+                $removed++;$bytes+=$entry.Snapshot.Bytes
+            }else{$skipped++}
         } catch {$skipped++}
     }
     [pscustomobject]@{Removed=$removed;Skipped=$skipped;Bytes=$bytes}

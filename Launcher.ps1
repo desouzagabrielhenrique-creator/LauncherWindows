@@ -34,9 +34,13 @@ namespace LauncherWindows {
 }
 if(!$SmokeTest){$null=[LauncherWindows.ShellIdentity]::SetCurrentProcessExplicitAppUserModelID('LauncherWindows.PosFormatacao')}
 $script:Journal=Join-Path $env:LOCALAPPDATA 'LauncherWindows\undo.json'
-$mutex=New-Object Threading.Mutex($false,'Local\LauncherWindows-UI')
-try {$owned=$mutex.WaitOne(0)} catch [Threading.AbandonedMutexException] {$owned=$true}
-if (!$owned) {throw 'O launcher já está aberto.'}
+$mutex=$null
+if(!$SmokeTest){
+    $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $mutex=New-Object Threading.Mutex($false,"Global\LauncherWindows-UI-$sid")
+    try {$owned=$mutex.WaitOne(0)} catch [Threading.AbandonedMutexException] {$owned=$true}
+    if(!$owned){$mutex.Dispose();throw 'O launcher já está aberto nesta conta.'}
+}
 $form=New-Object Windows.Forms.Form
 $form.Text='Launcher Windows | Pós-formatação'
 $appIcon=$null
@@ -124,6 +128,12 @@ function Info($p,$benefit,$risk) {
 $log=Control $form TextBox '' 14 631 972 74
 $log.Multiline=$true; $log.ReadOnly=$true; $log.ScrollBars='Vertical'; $log.Anchor='Bottom,Left,Right'
 function Note($text) { $log.AppendText("$(Get-Date -Format HH:mm:ss)  $text" + [Environment]::NewLine) }
+function Open-LauncherShortcut([string]$Target,[string]$Arguments) {
+    try{
+        if($Arguments){Start-Process -FilePath $Target -ArgumentList $Arguments}
+        else{Start-Process -FilePath $Target}
+    }catch{Note "Não foi possível abrir $Target. $($_.Exception.Message)"}
+}
 
 $welcome=Page 'Bem-vindo' 'Como você usa esta máquina?' 'Escolha o tipo de máquina e o uso principal para preencher sugestões. Só as opções marcadas serão executadas.'
 $null=Control $welcome Label 'Tipo de máquina' 20 122 250 24
@@ -164,7 +174,7 @@ $modeCheck=Check $game 'Ajustar Modo de Jogo' 115
 $mode=Choice $game @('Ligar','Desligar') 20 149
 $capCheck=Check $game 'Ajustar captura da Xbox Game Bar' 190
 $cap=Choice $game @('Desligar','Ligar') 20 224
-$gameHint=Info $game 'O Modo de Jogo prioriza a experiência de jogo. Desligar a captura mantém a gravação da Game Bar fora da sessão de jogo.' 'A Game Bar pode perder a função de gravar. A mudança pode exigir novo login.'
+$gameHint=Info $game 'O Modo de Jogo prioriza a experiência de jogo. Desligar a captura pode reduzir o trabalho em segundo plano enquanto você joga.' 'A Game Bar pode perder a função de gravar. A mudança pode exigir novo login.'
 $visual=Page 'Visual' 'Animações e transparência' 'Ajuste os efeitos da interface separadamente.'
 $animCheck=Check $visual 'Ajustar animações da barra de tarefas' 115
 $anim=Choice $visual @('Desligar','Ligar') 20 149
@@ -213,7 +223,9 @@ $setupApps=Check $remove 'Filtrar apps que aparecem no autounattend' 451
 $risk.ForeColor=$muted
 $script:Inventory=@()
 $script:InventoryLoaded=$false
+$script:InventoryLoading=$false
 $script:InventoryWarning=''
+$inventoryScript=Join-Path $PSScriptRoot 'Inventory.ps1'
 function Fill-AppList {
     $query=$filter.Text.Trim()
     $origin=[string]$originFilter.SelectedItem
@@ -241,17 +253,25 @@ function Fill-AppList {
     $uninstall.Enabled=$false
 }
 function Load-AppList {
-    $form.UseWaitCursor=$true
+    if($script:InventoryLoading){return}
+    $script:InventoryLoading=$true
     $appCount.Text='Buscando aplicativos instalados...'
     $appCount.Update()
     try{
         $script:InventoryWarning=''
-        $script:Inventory=@(Get-InstalledApps -WarningVariable warnings -WarningAction SilentlyContinue | Sort-Object Name,Origin,Identity -Unique)
-        if($warnings){$script:InventoryWarning='A lista pode estar incompleta.'; foreach($warning in $warnings){Note $warning.Message}}
+        $read=Invoke-LauncherOperation $form 'Buscando aplicativos instalados…' $inventoryScript 'Get-InstalledApps'
+        $script:Inventory=@($read.Items | Sort-Object Name,Origin,Identity -Unique)
+        if($read.Warnings.Count){$script:InventoryWarning='A lista pode estar incompleta.'; foreach($warning in $read.Warnings){Note $warning}}
         $script:InventoryLoaded=$true
         Fill-AppList
-    } catch { Note "Falha na leitura dos aplicativos: $($_.Exception.Message)" }
-    finally { $form.UseWaitCursor=$false }
+    } catch {
+        $script:InventoryLoaded=$false
+        $script:Inventory=@()
+        Fill-AppList
+        $appCount.Text='Falha na leitura. Clique em Atualizar lista para tentar novamente.'
+        Note "Falha na leitura dos aplicativos: $($_.Exception.Message)"
+    }
+    finally { $script:InventoryLoading=$false }
 }
 $refresh.Add_Click({Load-AppList})
 $filter.Add_TextChanged({Fill-AppList})
@@ -265,13 +285,13 @@ $setupApps.Add_CheckedChanged({Fill-AppList})
 $tabs.Add_SelectedIndexChanged({if($tabs.SelectedTab -eq $remove -and !$script:InventoryLoaded){Load-AppList}})
 
 $maintenance=Page 'Manutenção' 'Ferramentas do Windows' 'Abra as ferramentas nativas para revisar atualizações, inicialização, armazenamento e discos.'
-(Control $maintenance Button 'Windows Update' 20 120 200 36).Add_Click({Start-Process 'ms-settings:windowsupdate'})
-(Control $maintenance Button 'Apps de inicialização' 235 120 220 36).Add_Click({Start-Process 'ms-settings:startupapps'})
-(Control $maintenance Button 'Armazenamento' 470 120 205 36).Add_Click({Start-Process 'ms-settings:storagesense'})
-(Control $maintenance Button 'Otimizar unidades' 20 173 200 36).Add_Click({Start-Process "$env:SystemRoot\System32\dfrgui.exe"})
-(Control $maintenance Button 'Histórico de confiabilidade' 235 173 220 36).Add_Click({Start-Process "$env:SystemRoot\System32\perfmon.exe" -ArgumentList '/rel'})
-(Control $maintenance Button 'Gerenciador de tarefas' 470 173 205 36).Add_Click({Start-Process "$env:SystemRoot\System32\taskmgr.exe"})
-(Control $maintenance Button 'Diagnóstico DirectX' 685 173 200 36).Add_Click({Start-Process "$env:SystemRoot\System32\dxdiag.exe"})
+(Control $maintenance Button 'Windows Update' 20 120 200 36).Add_Click({Open-LauncherShortcut 'ms-settings:windowsupdate'})
+(Control $maintenance Button 'Apps de inicialização' 235 120 220 36).Add_Click({Open-LauncherShortcut 'ms-settings:startupapps'})
+(Control $maintenance Button 'Armazenamento' 470 120 205 36).Add_Click({Open-LauncherShortcut 'ms-settings:storagesense'})
+(Control $maintenance Button 'Otimizar unidades' 20 173 200 36).Add_Click({Open-LauncherShortcut "$env:SystemRoot\System32\dfrgui.exe"})
+(Control $maintenance Button 'Histórico de confiabilidade' 235 173 220 36).Add_Click({Open-LauncherShortcut "$env:SystemRoot\System32\perfmon.exe" '/rel'})
+(Control $maintenance Button 'Gerenciador de tarefas' 470 173 205 36).Add_Click({Open-LauncherShortcut "$env:SystemRoot\System32\taskmgr.exe"})
+(Control $maintenance Button 'Diagnóstico DirectX' 685 173 200 36).Add_Click({Open-LauncherShortcut "$env:SystemRoot\System32\dxdiag.exe"})
 $null=Control $maintenance Label 'Use o histórico para cruzar travamentos com atualizações e o Gerenciador de Tarefas para medir CPU e memória antes e depois. Para SSDs, mantenha a manutenção automática do Windows.' 20 248 875 80
 
 $graphics=Page 'Gráficos' 'GPU por jogo' 'Use a preferência gráfica do Windows para selecionar uma GPU por aplicativo. Escolha um executável para localizar a pasta ou copiar o caminho.'
@@ -292,8 +312,14 @@ $pickGame.Add_Click({
         if($dialog.ShowDialog($form) -eq 'OK'){$gamePath.Text=$dialog.FileName;$copyGame.Enabled=$true}
     }finally{$dialog.Dispose()}
 })
-$copyGame.Add_Click({if($gamePath.Text){[Windows.Forms.Clipboard]::SetText($gamePath.Text);Note 'Caminho copiado para usar em Procurar nas Configurações gráficas.'}})
-$nativeGraphics.Add_Click({Start-Process 'ms-settings:display-advancedgraphics'})
+$copyGame.Add_Click({
+    if(!$gamePath.Text){return}
+    try{
+        [Windows.Forms.Clipboard]::SetText($gamePath.Text)
+        Note 'Caminho copiado para usar em Procurar nas Configurações gráficas.'
+    }catch{Note "Não foi possível copiar o caminho. $($_.Exception.Message)"}
+})
+$nativeGraphics.Add_Click({Open-LauncherShortcut 'ms-settings:display-advancedgraphics'})
 
 $clean=Page 'Limpeza' 'Limpeza com prévia' 'Marque as categorias e analise antes de excluir. A prévia considera a idade dos arquivos no perfil em execução.'
 $categories=Control $clean CheckedListBox '' 20 111 890 79
@@ -309,6 +335,7 @@ foreach($column in @(@('Categoria',231),@('Arquivos',90),@('Até',110),@('Efeito
 }
 $null=Control $clean Label 'Benefício: recupera espaço. Risco: a remoção é permanente. Apagar shaders pode aumentar o tempo do primeiro carregamento dos jogos.' 20 391 900 50
 $script:CleanupPreview=@()
+$maintenanceScript=Join-Path $PSScriptRoot 'Maintenance.ps1'
 function Show-CleanupPreview([string[]]$Selected) {
     $cleanGrid.Items.Clear()
     foreach($category in $Selected){
@@ -328,23 +355,26 @@ $previewClean.Add_Click({
     try{
         $selected=@(foreach($item in $categories.CheckedItems){[string]$item})
         if(!$selected.Count){Note 'Marque uma categoria para analisar.';return}
-        $form.UseWaitCursor=$true
-        $script:CleanupPreview=@(Get-CleanupPreview $selected)
+        $result=Invoke-LauncherOperation $form 'Analisando arquivos…' $maintenanceScript 'Get-CleanupPreview' @{Categories=$selected}
+        $script:CleanupPreview=$result.Items
         Show-CleanupPreview $selected
         Note "Prévia concluída: $($script:CleanupPreview.Count) arquivos elegíveis."
-    }catch{Note "Falha ao analisar a limpeza: $($_.Exception.Message)"}
-    finally{$form.UseWaitCursor=$false}
+    }catch{
+        $script:CleanupPreview=@();$cleanGrid.Items.Clear();$executeClean.Enabled=$false
+        Note "Falha ao analisar a limpeza: $($_.Exception.Message)"
+    }
 })
 $executeClean.Add_Click({
     if(!$script:CleanupPreview.Count){return}
     $count=$script:CleanupPreview.Count
     if([Windows.Forms.MessageBox]::Show("Apagar permanentemente até $count arquivos listados na prévia?",'Confirmar limpeza','YesNo','Warning') -ne 'Yes'){return}
-    $form.UseWaitCursor=$true
     try{
-        $result=Invoke-SelectedCleanup $script:CleanupPreview
+        $operation=Invoke-LauncherOperation $form 'Limpando arquivos confirmados…' $maintenanceScript 'Invoke-SelectedCleanup' @{Preview=$script:CleanupPreview}
+        $result=$operation.Items[0]
         Note ("Limpeza: {0} removidos, {1} ignorados, {2:N2} MB em arquivos removidos." -f $result.Removed,$result.Skipped,($result.Bytes/1MB))
-    }finally{
-        $script:CleanupPreview=@();$cleanGrid.Items.Clear();$executeClean.Enabled=$false;$form.UseWaitCursor=$false
+    }catch{Note "Falha ao executar a limpeza: $($_.Exception.Message)"}
+    finally{
+        $script:CleanupPreview=@();$cleanGrid.Items.Clear();$executeClean.Enabled=$false
     }
 })
 
@@ -354,11 +384,20 @@ $repair=Control $recovery Button 'Executar DISM e SFC' 280 121 228 36
 $null=Control $recovery Label 'Proteção do Sistema: configure o espaço reservado e crie um ponto manual. O ponto ajuda a recuperar configurações e drivers e não substitui uma cópia dos seus arquivos.' 20 183 895 60
 $null=Control $recovery Label 'DISM e SFC: reparam componentes e arquivos do Windows. Podem usar disco, CPU e rede durante alguns minutos. Use quando o sistema apresentar falhas e deixe terminar antes de reiniciar.' 20 256 895 63
 $null=Control $recovery Label 'Recomendação: deixe a proteção disponível. Se o PC está funcionando normalmente, pule o reparo.' 20 335 895 54
-$restoreButton.Add_Click({Start-Process "$env:SystemRoot\System32\SystemPropertiesProtection.exe"})
+$restoreButton.Add_Click({Open-LauncherShortcut "$env:SystemRoot\System32\SystemPropertiesProtection.exe"})
+$script:RepairProcess=$null
 $repair.Add_Click({
-    if([Windows.Forms.MessageBox]::Show('Executar DISM e, se ele concluir com sucesso, SFC? Aguarde o fim antes de reiniciar.','Reparar Windows','YesNo','Question') -ne 'Yes'){return}
-    try{Start-Process -FilePath (Join-Path $PSScriptRoot 'RepararWindows.cmd');Note 'Reparo aberto em uma janela separada.'}
-    catch{Note "Falha ao iniciar o reparo: $($_.Exception.Message)"}
+    try{
+        if($script:RepairProcess){
+            if(!$script:RepairProcess.HasExited){Note 'Já existe uma janela de reparo aberta.';return}
+            $script:RepairProcess.Dispose()
+            $script:RepairProcess=$null
+        }
+        if([Windows.Forms.MessageBox]::Show('Executar DISM e, se ele concluir com sucesso, SFC? Aguarde o fim antes de reiniciar.','Reparar Windows','YesNo','Question') -ne 'Yes'){return}
+        if(!(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'RepararWindows.cmd') -PathType Leaf)){throw 'RepararWindows.cmd está ausente.'}
+        $script:RepairProcess=Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -WorkingDirectory $PSScriptRoot -ArgumentList '/d /c .\RepararWindows.cmd' -PassThru
+        Note 'Reparo aberto em uma janela separada.'
+    }catch{Note "Falha ao iniciar o reparo: $($_.Exception.Message)"}
 })
 
 $desktop=Page 'Interface' 'Widgets, arquivos recentes e busca' 'Ajustes opcionais. Marque as linhas que você quer aplicar e escolha o comportamento de cada uma.'
@@ -376,7 +415,7 @@ $searchSupported=$edition -match '^(Enterprise|Education|IoTEnterprise)'
 $searchCheck.Enabled=$searchSupported; $searchChoice.Enabled=$searchSupported
 $searchText=if($searchSupported){'Benefício: pesquisa local mais simples. Efeito: remove resultados da web para todos os perfis.'}else{'O bloqueio oficial da web não é compatível com esta edição. Abra as permissões para revisar destaques e conteúdo em nuvem.'}
 $null=Control $desktop Label $searchText 319 318 605 53
-$searchNative.Add_Click({Start-Process 'ms-settings:search-permissions'})
+$searchNative.Add_Click({Open-LauncherShortcut 'ms-settings:search-permissions'})
 
 $drivers=Page 'Drivers' 'Drivers para o seu hardware' 'Confira os modelos detectados e abra o suporte oficial. Em notebooks, procure primeiro o modelo completo no site do fabricante.'
 $board=Hardware Win32_BaseBoard | Select-Object -First 1
@@ -396,11 +435,11 @@ $gpuNames=$gpu -join ' '
 $driverNvidia.Enabled=$gpuNames -match 'NVIDIA|GeForce|Quadro'
 $driverAmd.Enabled=($gpuNames -match 'AMD|Radeon') -or ($cpu.Name -match 'AMD|Ryzen')
 $driverIntel.Enabled=($gpuNames -match 'Intel') -or ($cpu.Name -match 'Intel')
-$driverUpdate.Add_Click({Start-Process 'ms-settings:windowsupdate'})
-$driverOem.Add_Click({if($script:OemLink){Start-Process $script:OemLink}})
-$driverNvidia.Add_Click({Start-Process 'https://www.nvidia.com/Download/index.aspx'})
-$driverAmd.Add_Click({Start-Process 'https://www.amd.com/en/support/download/drivers.html'})
-$driverIntel.Add_Click({Start-Process 'https://www.intel.com/content/www/us/en/download-center/home.html'})
+$driverUpdate.Add_Click({Open-LauncherShortcut 'ms-settings:windowsupdate'})
+$driverOem.Add_Click({if($script:OemLink){Open-LauncherShortcut $script:OemLink}})
+$driverNvidia.Add_Click({Open-LauncherShortcut 'https://www.nvidia.com/Download/index.aspx'})
+$driverAmd.Add_Click({Open-LauncherShortcut 'https://www.amd.com/en/support/download/drivers.html'})
+$driverIntel.Add_Click({Open-LauncherShortcut 'https://www.intel.com/content/www/us/en/download-center/home.html'})
 $null=Control $drivers Label 'Benefício: encontrar o instalador correto. Risco: um driver incompatível pode causar instabilidade. Confira o modelo, a versão do Windows e se o produto é desktop ou notebook antes de instalar.' 20 281 885 82
 
 $memory=Page 'Medição' 'RAM antes e depois' 'Salve uma referência, aplique o ajuste que quer testar e compare. Use os mesmos apps abertos e o mesmo tempo de repouso depois do login.'
@@ -487,7 +526,7 @@ $preset=Control $videos Button 'Marcar sugestões para jogos' 20 347 285 36
 $refButton=Control $videos Button 'Abrir fontes e cobertura' 320 347 235 36
 $refButton.Add_Click({
     $readme='"' + (Join-Path $PSScriptRoot 'README.md') + '"'
-    Start-Process -FilePath "$env:SystemRoot\System32\notepad.exe" -ArgumentList $readme
+    Open-LauncherShortcut "$env:SystemRoot\System32\notepad.exe" $readme
 })
 $null=Control $videos Label 'O preset marca energia, tela, suspensão e Modo de Jogo. Mouse, visual, captura e apps continuam à sua escolha.' 20 397 900 45
 
@@ -500,7 +539,7 @@ foreach($column in @(@('Política',457),@('Área',164),@('Disponibilidade',245))
 $policyText=Control $policies Label 'Selecione uma política para ler o efeito. Algumas mudanças afetam todos os perfis e exigem novo login ou uma reinicialização.' 20 324 899 52
 $gpedit=Control $policies Button 'Abrir Editor de Política de Grupo' 20 383 279 35
 $gpedit.Enabled=Test-Path -LiteralPath "$env:SystemRoot\System32\gpedit.msc"
-$gpedit.Add_Click({Start-Process "$env:SystemRoot\System32\mmc.exe" -ArgumentList ('"' + "$env:SystemRoot\System32\gpedit.msc" + '"')})
+$gpedit.Add_Click({Open-LauncherShortcut "$env:SystemRoot\System32\mmc.exe" ('"' + "$env:SystemRoot\System32\gpedit.msc" + '"')})
 $policyGrid.Add_SelectedIndexChanged({
     if($policyGrid.SelectedItems.Count){$policyText.Text=$policyGrid.SelectedItems[0].Tag.Effect}
     else{$policyText.Text='Selecione uma política para ler o efeito. Algumas mudanças afetam todos os perfis e exigem novo login ou uma reinicialização.'}
@@ -670,7 +709,10 @@ $tabs.Add_SelectedIndexChanged({
     if($tabs.SelectedTab -eq $policies){Sync-PolicyGrid}
 })
 $machine.Add_SelectedIndexChanged({
-    if($machine.SelectedIndex -eq 1){$script:PolicySelection.Remove('PolicySensors')}
+    $isNotebook=$machine.SelectedIndex -eq 1
+    $screen.DC.Enabled=$isNotebook
+    $sleep.DC.Enabled=$isNotebook
+    if($isNotebook){$script:PolicySelection.Remove('PolicySensors')}
     Sync-PolicyGrid
     Sync-BatchGrid
 })
@@ -681,20 +723,31 @@ $apply.Anchor='Bottom,Left'; $undo.Anchor='Bottom,Left'
 foreach($b in @($apply,$review,$install,$uninstall,$preset,$nativeGraphics,$executeClean,$restoreButton,$baseRam,$batchRun)){Appearance $b $true}
 foreach($b in @($undo,$refresh,$native,$refButton,$pickGame,$copyGame,$previewClean,$repair,$searchNative,$driverUpdate,$driverOem,$driverNvidia,$driverAmd,$driverIntel,$compareRam,$batchSuggest,$batchClear,$gpedit)+@($maintenance.Controls | Where-Object {$_ -is [Windows.Forms.Button]})){Appearance $b $false}
 function Recommend {
+    param([switch]$ApplyValues)
     $isNotebook=$machine.SelectedIndex -eq 1
     $r=Get-Recommendation ([string]$purpose.SelectedItem) $isNotebook $ram
-    $plan.SelectedItem=$r.Plan
-    $screen.AC.Value=$r.Screen; $screen.DC.Value=$r.BatteryScreen; $screen.DC.Enabled=$isNotebook
-    $sleep.AC.Value=$r.Sleep; $sleep.DC.Value=$r.BatterySleep; $sleep.DC.Enabled=$isNotebook
+    if($ApplyValues){
+        $plan.SelectedItem=$r.Plan
+        $screen.AC.Value=$r.Screen; $screen.DC.Value=$r.BatteryScreen
+        $sleep.AC.Value=$r.Sleep; $sleep.DC.Value=$r.BatterySleep
+    }
     $powerHint.Text="Recomendação: $($r.Plan) para $($purpose.SelectedItem)."
-    $screen.Hint.Text="Recomendação: $($r.Screen) min na tomada e $($r.BatteryScreen) min na bateria."
-    $sleep.Hint.Text="Recomendação: $($r.Sleep) min na tomada e $($r.BatterySleep) min na bateria."
+    $screenText="Recomendação: $($r.Screen) min na tomada"
+    $sleepText="Recomendação: $($r.Sleep) min na tomada"
+    if($isNotebook){
+        $screenText+=" e $($r.BatteryScreen) min na bateria"
+        $sleepText+=" e $($r.BatterySleep) min na bateria"
+    }
+    $screen.Hint.Text="$screenText."
+    $sleep.Hint.Text="$sleepText."
     $gameHint.Text="Recomendação: $($r.Game) o Modo de Jogo. Mantenha a captura se usa a Game Bar."
     $visualHint.Text="Recomendação: $($r.Visual)"
 }
-$review.Add_Click({Recommend; $tabs.SelectedTab=$batch})
+$purpose.Add_SelectedIndexChanged({Recommend})
+$machine.Add_SelectedIndexChanged({Recommend})
+$review.Add_Click({$tabs.SelectedTab=$batch})
 $batchSuggest.Add_Click({
-    Recommend
+    Recommend -ApplyValues
     foreach($control in @($powerCheck,$screen.Check,$sleep.Check)){$control.Checked=$true}
     if($purpose.SelectedItem -in 'Jogos','Uso misto'){$modeCheck.Checked=$true;$mode.SelectedItem='Ligar'}
     Sync-BatchGrid
@@ -702,13 +755,19 @@ $batchSuggest.Add_Click({
 })
 $preset.Add_Click({
     $purpose.SelectedItem='Jogos'
-    Recommend
+    Recommend -ApplyValues
     foreach($control in @($powerCheck,$screen.Check,$sleep.Check,$modeCheck)){$control.Checked=$true}
     $mode.SelectedItem='Ligar'
     Note 'Sugestões de jogos marcadas. Revise as abas e clique em Aplicar quando quiser.'
     $tabs.SelectedTab=$batch
 })
-Recommend
+$screen.DC.Enabled=$machine.SelectedIndex -eq 1
+$sleep.DC.Enabled=$machine.SelectedIndex -eq 1
+Recommend -ApplyValues
+function Invoke-BatchStep($Name,[scriptblock]$Action,[hashtable]$State) {
+    try{& $Action; $State.Completed++}
+    catch{$State.Failed++; Note "Falhou — $($Name): $($_.Exception.Message)"}
+}
 function Invoke-OptimizationBatch {
     try {
         $timers=@{}
@@ -728,13 +787,21 @@ function Invoke-OptimizationBatch {
         $cleanup=@()
         $cleanCategories=@(foreach($item in $categories.CheckedItems){[string]$item})
         if(!$selectedSettings.Count -and !$selectedPolicies.Count -and !$cleanCategories.Count){Note 'Marque pelo menos um ajuste.';return}
+        $state=@{Completed=0;Failed=0}
         if($cleanCategories.Count){
-            $cleanup=@(Get-CleanupPreview $cleanCategories)
-            $script:CleanupPreview=$cleanup
-            Show-CleanupPreview $cleanCategories
-            if($cleanup.Count){
-                $size=($cleanup | Measure-Object Bytes -Sum).Sum
-            }else{Note 'Nenhum arquivo elegível nas categorias selecionadas.'}
+            try{
+                $preview=Invoke-LauncherOperation $form 'Analisando arquivos…' $maintenanceScript 'Get-CleanupPreview' @{Categories=$cleanCategories}
+                $cleanup=$preview.Items
+                $script:CleanupPreview=$cleanup
+                Show-CleanupPreview $cleanCategories
+                if($cleanup.Count){
+                    $size=($cleanup | Measure-Object Bytes -Sum).Sum
+                }else{Note 'Nenhum arquivo elegível nas categorias selecionadas.'}
+            }catch{
+                $script:CleanupPreview=@();$cleanGrid.Items.Clear();$executeClean.Enabled=$false
+                $state.Failed++
+                Note "Falha na análise da limpeza: $($_.Exception.Message)"
+            }
         }
         $disableMemory=@($selectedSettings | Where-Object { $_.ContainsKey('PostSetup') -and $_.PostSetup.Key -eq 'MemoryCompression' -and $_.Choice.SelectedItem -eq 'Desligar' }).Count -gt 0
         if($cleanup.Count -or $selectedPolicies.Count -or $disableMemory){
@@ -756,35 +823,55 @@ function Invoke-OptimizationBatch {
             }
         }
         $selected=if($powerCheck.Checked){[string]$plan.SelectedItem}else{'Manter plano atual'}
-        if($selected -ne 'Manter plano atual' -or $timers.Count){
-            Set-LauncherPlan $selected $timers
-            Note 'Ajustes de energia gravados.'
+        if($powerCheck.Checked -or $timers.Count){
+            Invoke-BatchStep 'Energia' {
+                if($selected -eq 'Manter plano atual' -and !$timers.Count){
+                    Note 'O plano de energia atual foi mantido.'
+                }else{
+                    Set-LauncherPlan $selected $timers
+                    Note 'Ajustes de energia gravados.'
+                }
+            } $state
         }
         foreach($row in ($selectedSettings | Where-Object { $_.ContainsKey('Key') })){
-            Set-Preference $row.Key ([int]($row.Choice.SelectedItem -in 'Ligar','Mostrar'))
-            Note "$($row.Name): $($row.Choice.SelectedItem)."
+            Invoke-BatchStep $row.Name {
+                Set-Preference $row.Key ([int]($row.Choice.SelectedItem -in 'Ligar','Mostrar'))
+                Note "$($row.Name): $($row.Choice.SelectedItem)."
+            } $state
         }
         if($mouseCheck.Checked){
-            Set-MouseAcceleration ($mouseChoice.SelectedItem -eq 'Ligar')
-            Note "Aceleração do ponteiro: $($mouseChoice.SelectedItem)."
+            Invoke-BatchStep 'Aceleração do ponteiro' {
+                Set-MouseAcceleration ($mouseChoice.SelectedItem -eq 'Ligar')
+                Note "Aceleração do ponteiro: $($mouseChoice.SelectedItem)."
+            } $state
         }
         foreach($entry in ($selectedSettings | Where-Object {$_.ContainsKey('PostSetup')})){
             $row=$entry.PostSetup
-            $value=[int]$row.Values[$row.Choice.SelectedIndex]
-            if($row.Key -eq 'MemoryCompression'){Set-LauncherMemoryCompression ([bool]$value)}
-            else{Set-Preference $row.Key $value}
-            Note "$($row.Name): $($row.Choice.SelectedItem)."
+            Invoke-BatchStep $row.Name {
+                $value=[int]$row.Values[$row.Choice.SelectedIndex]
+                if($row.Key -eq 'MemoryCompression'){Set-LauncherMemoryCompression ([bool]$value)}
+                else{Set-Preference $row.Key $value}
+                Note "$($row.Name): $($row.Choice.SelectedItem)."
+            } $state
         }
         foreach($policy in $selectedPolicies){
-            Set-OptimizationPolicy $policy.Id $edition $osBuild $isNotebook
-            Note "Política configurada: $($policy.Name)."
+            Invoke-BatchStep $policy.Name {
+                Set-OptimizationPolicy $policy.Id $edition $osBuild $isNotebook
+                Note "Política configurada: $($policy.Name)."
+            } $state
         }
         if($cleanup.Count){
-            $result=Invoke-SelectedCleanup $cleanup
-            Note ('Limpeza: {0} removidos, {1} ignorados, {2:N2} MB em arquivos removidos.' -f $result.Removed,$result.Skipped,($result.Bytes/1MB))
-            $script:CleanupPreview=@();$cleanGrid.Items.Clear();$executeClean.Enabled=$false
+            Invoke-BatchStep 'Limpeza' {
+                try{
+                    $operation=Invoke-LauncherOperation $form 'Limpando arquivos confirmados…' $maintenanceScript 'Invoke-SelectedCleanup' @{Preview=$cleanup}
+                    $result=$operation.Items[0]
+                    Note ('Limpeza: {0} removidos, {1} ignorados, {2:N2} MB em arquivos removidos.' -f $result.Removed,$result.Skipped,($result.Bytes/1MB))
+                }finally{
+                    $script:CleanupPreview=@();$cleanGrid.Items.Clear();$executeClean.Enabled=$false
+                }
+            } $state
         }
-        Note 'Concluído. Alguns efeitos podem exigir novo login.'
+        Note "Lote concluído: $($state.Completed) etapa(s) concluída(s), $($state.Failed) com erro. Alguns ajustes exigem novo login."
     }catch{Note "Aplicação interrompida: $($_.Exception.Message). Use Desfazer para reverter ajustes registrados."}
 }
 $apply.Add_Click({$tabs.SelectedTab=$batch})
@@ -793,37 +880,48 @@ $undo.Add_Click({
     try {
         if(!(@(Read-Undo).Count)){Note 'Nenhum ajuste registrado.';return}
         if([Windows.Forms.MessageBox]::Show('Desfazer as configurações registradas pelo launcher?','Desfazer','YesNo','Question') -ne 'Yes'){return}
-        Undo-LauncherChanges
-        Note 'Ajustes revertidos. Alguns efeitos podem exigir novo login.'
+        $result=Undo-LauncherChanges
+        Note "Ajustes revertidos: $($result.Restored)."
+        if($result.Conflicts.Count){
+            Note 'Alterações manuais preservadas e retiradas da fila de reversão.'
+            foreach($message in $result.Conflicts){Note $message}
+        }
+        if($result.Errors.Count){
+            Note 'Alguns ajustes ficaram pendentes. Você pode tentar novamente.'
+            foreach($message in $result.Errors){Note $message}
+        }
+        if($result.Restored){Note 'Alguns efeitos podem exigir novo login.'}
     }catch{Note "Reversão interrompida: $($_.Exception.Message)"}
 })
 
 $timer=New-Object Windows.Forms.Timer; $timer.Interval=500
 $script:Queue=New-Object 'System.Collections.Generic.Queue[object]'
 $script:Child=$null
-$script:RefreshAfterBatch=$false
 function Next-App {
     while($script:Queue.Count){
         $job=$script:Queue.Dequeue()
+        $label=$job.Label
         try{
+            if($job.Selection){
+                $inventory=@(Get-InstalledApps -Kind $job.Selection.Kind -WarningAction SilentlyContinue)
+                $target=Resolve-UninstallTargets @($job.Selection) $inventory $job.Advanced
+                $job=Get-UninstallJob $target $job.Winget $job.Advanced
+            }
             $script:Child=Start-Process -FilePath $job.File -ArgumentList $job.Args -PassThru
-            $script:ChildLabel=$job.Label
-            Note "WinGet: $($job.Label). Acompanhe na janela do instalador."
+            $script:ChildLabel=$label
+            Note "Fila de aplicativos: $label."
             return
-        }catch{Note "Falha ao abrir WinGet: $($_.Exception.Message)"}
+        }catch{Note "Operação ignorada — $($label): $($_.Exception.Message)"}
     }
     $timer.Stop()
     $install.Enabled=$true; $refresh.Enabled=$true
-    if($script:RefreshAfterBatch){
-        $script:RefreshAfterBatch=$false
-        Load-AppList
-    }
+    if($script:InventoryLoaded){Load-AppList}
 }
 $timer.Add_Tick({
     if($script:Child -and $script:Child.HasExited){
         $exit=$script:Child.ExitCode
         if($exit -eq 0){Note "Concluído: $script:ChildLabel."}
-        else{Note "WinGet retornou $exit para $script:ChildLabel."}
+        else{Note "A operação retornou $exit para $script:ChildLabel."}
         $script:Child.Dispose();$script:Child=$null
         Next-App
     }
@@ -831,6 +929,7 @@ $timer.Add_Tick({
 function Queue-Apps($operation,[string[]]$ids) {
     $command=Get-Command winget.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if(!$command){Note 'WinGet ausente. Atualize o Instalador de Aplicativo na Microsoft Store.';return}
+    if($script:Child -or $script:Queue.Count){Note 'Já existe uma fila em andamento.';return}
     if(!$ids.Count){Note 'Informe ou selecione pelo menos um ID.';return}
     foreach($id in $ids){if(!(Test-PackageId $id)){Note "ID inválido: $id";return}}
     $script:Winget=$command.Source
@@ -840,7 +939,6 @@ function Queue-Apps($operation,[string[]]$ids) {
         $script:Queue.Enqueue(@{File=$script:Winget;Args=$argsList;Label="$operation $id"})
     }
     foreach($b in @($install,$uninstall,$refresh)){$b.Enabled=$false}
-    $script:RefreshAfterBatch=$script:InventoryLoaded
     $timer.Start()
     Next-App
 }
@@ -860,15 +958,19 @@ $uninstall.Add_Click({
     try{
         $command=Get-Command winget.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
         $winget=if($command){$command.Source}
-        $jobs=@(foreach($app in $chosen){Get-UninstallJob $app $winget $advanced.Checked})
+        $current=@(Get-InstalledApps -WarningAction SilentlyContinue)
+        $verified=@(Resolve-UninstallTargets $chosen $current $advanced.Checked)
+        $jobs=@(foreach($app in $verified){
+            $null=Get-UninstallJob $app $winget $advanced.Checked
+            @{Selection=$app;Winget=$winget;Advanced=$advanced.Checked;Label=$app.Name}
+        })
         foreach($job in $jobs){$script:Queue.Enqueue($job)}
         foreach($b in @($install,$uninstall,$refresh)){$b.Enabled=$false}
-        $script:RefreshAfterBatch=$true
         $timer.Start()
         Next-App
     }catch{Note "Desinstalação indisponível: $($_.Exception.Message)"}
 })
-$native.Add_Click({Start-Process 'ms-settings:appsfeatures'})
+$native.Add_Click({Open-LauncherShortcut 'ms-settings:appsfeatures'})
 $form.Add_FormClosing({
     param($sender,$eventArgs)
     if($script:Child -or $script:Queue.Count){
@@ -877,11 +979,32 @@ $form.Add_FormClosing({
 })
 foreach($tabPage in $tabs.TabPages){Register-LauncherPage $tabPage}
 $tabs.Add_SelectedIndexChanged({Update-LauncherPage $tabs.SelectedTab})
-$form.Add_Shown({Update-LauncherPage $tabs.SelectedTab})
+$form.Add_Shown({
+    $area=[Windows.Forms.Screen]::FromControl($form).WorkingArea
+    $form.MinimumSize=[Drawing.Size]::new([Math]::Min($area.Width,$form.MinimumSize.Width),[Math]::Min($area.Height,$form.MinimumSize.Height))
+    $width=[Math]::Min($area.Width,$form.Width)
+    $height=[Math]::Min($area.Height,$form.Height)
+    $left=[Math]::Max($area.Left,[Math]::Min($form.Left,$area.Right-$width))
+    $top=[Math]::Max($area.Top,[Math]::Min($form.Top,$area.Bottom-$height))
+    $form.SetBounds($left,$top,$width,$height)
+    Update-LauncherPage $tabs.SelectedTab
+})
 $tabs.Add_SizeChanged({Update-LauncherPage $tabs.SelectedTab})
 try {
     if($SmokeTest){
         if(!$appIcon -or !$appLogo -or !$form.ShowIcon){throw 'Identidade visual ausente.'}
+        $operation=Invoke-LauncherOperation $form 'Teste do progresso' $maintenanceScript 'Start-Sleep' @{Milliseconds=400}
+        if($operation.Items.Count -or $operation.Warnings.Count){throw 'Saída inesperada da operação em segundo plano.'}
+        $operation=Invoke-LauncherOperation $form 'Teste do progresso' $maintenanceScript 'Get-CleanupPreview' @{Categories=@()}
+        if($operation.Items.Count){throw 'A análise retornou itens sem categorias.'}
+        $operation=Invoke-LauncherOperation $form 'Teste do progresso' $maintenanceScript 'Write-Warning' @{Message='Aviso de teste'}
+        if($operation.Items.Count -or $operation.Warnings.Count -ne 1 -or $operation.Warnings[0] -ne 'Aviso de teste'){
+            throw 'A operação perdeu um aviso de leitura.'
+        }
+        $workerError=$null
+        try{$null=Invoke-LauncherOperation $form 'Teste do progresso' $maintenanceScript 'Get-CleanupRoot' @{Category='Inválida'}}
+        catch{$workerError=$_.Exception.Message}
+        if($workerError -notmatch 'Categoria de limpeza desconhecida'){throw 'A operação perdeu o erro de leitura.'}
         if($tabs.TabCount -ne 20 -or $plan.Items.Count -ne 4 -or $appList.Items.Count -ne 12){throw "Falha na montagem da interface. Abas=$($tabs.TabCount) Planos=$($plan.Items.Count) Apps=$($appList.Items.Count)"}
         $script:Inventory=@(
             [pscustomobject]@{Name='Calculadora';Origin='Windows / Microsoft';Publisher='Microsoft';Version='1.0';CanRemove=$true;AdvancedOnly=$false},
@@ -893,6 +1016,23 @@ try {
         if($grid.Items.Count -ne 3 -or $grid.Items[1].SubItems[3].Text -ne 'Bloqueado' -or $grid.Items[2].SubItems[3].Text -ne 'Modo avançado'){throw 'Falha ao montar a lista de aplicativos.'}
         $filter.Text='calcu'
         if($grid.Items.Count -ne 1 -or $grid.Items[0].Text -ne 'Calculadora'){throw 'Falha no filtro de aplicativos.'}
+        & {
+            $stale=[pscustomobject]@{Name='Antigo';Key='Antigo';Product='';Scope='machine';Kind='WinGet';Identity='Antigo';Version='1.0';CanRemove=$true}
+            $updated=$stale.PSObject.Copy()
+            $updated.Version='2.0'
+            $valid=[pscustomobject]@{Name='Outro';Key='Outro';Product='';Scope='machine';Kind='WinGet';Identity='Outro';Version='1.0';CanRemove=$true}
+            function Get-InstalledApps {param($WarningAction) $updated; $valid}
+            function Start-Process {param($FilePath,$ArgumentList,[switch]$PassThru) $ArgumentList}
+            foreach($app in @($stale,$valid)){
+                $script:Queue.Enqueue(@{Selection=$app;Winget='winget.exe';Advanced=$false;Label=$app.Name})
+            }
+            try{
+                Next-App
+                if($script:Child -notcontains '"Outro"' -or $script:ChildLabel -ne 'Outro' -or $log.Text -notmatch 'Operação ignorada — Antigo'){
+                    throw 'A fila não pulou o aplicativo modificado após a confirmação.'
+                }
+            }finally{$script:Child=$null;$script:Queue.Clear()}
+        }
         $tabs.SelectedTab=$batch
         $null=$batchGrid.Handle
         Sync-BatchGrid
@@ -906,12 +1046,24 @@ try {
         $machine.SelectedIndex=0
         $script:PolicySelection['PolicySensors']=$true
         $machine.SelectedIndex=1
+        if(!$screen.DC.Enabled -or !$sleep.DC.Enabled){throw 'Controles de bateria indisponíveis no Notebook.'}
         if($script:PolicySelection.ContainsKey('PolicySensors') -or
             @($policyGrid.Items | Where-Object Text -EQ 'Desativar sensores').Count -or
             @($batchGrid.Items | Where-Object Text -EQ 'Desativar sensores').Count){
             throw 'Sensores foram incluídos no perfil Notebook.'
         }
+        $machine.SelectedIndex=0
+        if($screen.DC.Enabled -or $sleep.DC.Enabled){throw 'Controles de bateria acessíveis no Desktop.'}
         $machine.SelectedIndex=$originalMachine
+        $screen.AC.Value=47
+        $plan.SelectedItem='Desempenho Máximo'
+        $purpose.SelectedItem='Uso misto'
+        $review.PerformClick()
+        if($screen.AC.Value -ne 47 -or $plan.SelectedItem -ne 'Desempenho Máximo'){
+            throw 'Consultar recomendações apagou as escolhas manuais.'
+        }
+        Recommend -ApplyValues
+        $purpose.SelectedItem='Trabalho e estudo'
         $script:SimulatedOptimizations=@()
         function Set-Preference($Key,$Value){$script:SimulatedOptimizations+="$Key=$Value"}
         function Set-LauncherPlan($Plan,$Timers){throw 'Um plano desmarcado entrou na fila.'}
@@ -920,6 +1072,29 @@ try {
         Invoke-OptimizationBatch
         if(($script:SimulatedOptimizations -join ',') -ne 'GameMode=1'){throw 'O lote não aplicou somente o item selecionado.'}
         $batchGrid.Items[3].Checked=$false
+        $script:SimulatedOptimizations=@()
+        function Set-Preference($Key,$Value){
+            if($Key -eq 'GameMode'){throw 'Falha simulada no Modo de Jogo.'}
+            $script:SimulatedOptimizations+="$Key=$Value"
+        }
+        $batchGrid.Items[3].Checked=$true
+        $batchGrid.Items[4].Checked=$true
+        Invoke-OptimizationBatch
+        if(($script:SimulatedOptimizations -join ',') -ne 'Capture=0' -or $log.Text -notmatch '1 com erro'){
+            throw 'Uma falha isolada interrompeu o lote.'
+        }
+        $batchGrid.Items[3].Checked=$false
+        $log.Clear()
+        $script:SimulatedOptimizations=@()
+        & {
+            function Invoke-LauncherOperation {throw 'Falha simulada ao analisar a limpeza.'}
+            $categories.SetItemChecked(0,$true)
+            try{Invoke-OptimizationBatch}finally{$categories.SetItemChecked(0,$false)}
+        }
+        if(($script:SimulatedOptimizations -join ',') -ne 'Capture=0' -or $log.Text -notmatch 'Falha na análise da limpeza' -or $log.Text -notmatch '1 com erro'){
+            throw 'Um erro de prévia bloqueou os ajustes selecionados.'
+        }
+        $batchGrid.Items[4].Checked=$false
         $log.Clear()
         $form.CreateControl()
         $originalSize=$form.Size
@@ -927,10 +1102,16 @@ try {
         foreach($page in $tabs.TabPages){
             $tabs.SelectedTab=$page
             Update-LauncherPage $page
-            foreach($entry in $page.Tag){
-                $c=$entry.Control
+            for($i=0;$i -lt $page.Tag.Count;$i++){
+                $c=$page.Tag[$i].Control
                 if($c -is [Windows.Forms.Label] -and $c.Height -lt (Get-LauncherTextHeight $c $c.Width)){
                     throw "Texto cortado em $($page.Text): $($c.Text)"
+                }
+                for($j=0;$j -lt $i;$j++){
+                    $other=$page.Tag[$j].Control
+                    if($c.Bounds.IntersectsWith($other.Bounds)){
+                        throw "Controles sobrepostos em $($page.Text): '$($c.Text)' e '$($other.Text)'."
+                    }
                 }
             }
         }
@@ -942,7 +1123,7 @@ try {
             $demoAfter=[pscustomobject]@{Time='2026-12-13T15:04:00Z';Boot=$demo.Boot;UptimeMinutes=24;TotalKiB=16000000;UsedKiB=6150000;AvailableKiB=9850000}
             Show-RamComparison $demo $demoAfter
             $purpose.SelectedItem='Jogos'
-            Recommend
+            Recommend -ApplyValues
             foreach($control in @($powerCheck,$screen.Check,$sleep.Check,$modeCheck)){$control.Checked=$true}
             $target=$tabs.TabPages | Where-Object Text -EQ $PreviewTab | Select-Object -First 1
             if(!$target){throw "Aba de prévia inexistente: $PreviewTab"}
@@ -959,9 +1140,11 @@ try {
         'Interface, inventário de exemplo e filtro verificados sem alterar o Windows.'
     }else{Note 'Selecione apenas os ajustes desejados.';[void]$form.ShowDialog()}
 }finally{
+    if($script:RepairProcess){$script:RepairProcess.Dispose()}
+    if($script:Child){$script:Child.Dispose()}
     $timer.Dispose();$form.Dispose()
     if($appIcon){$appIcon.Dispose()}
     if($appLogo){$appLogo.Dispose()}
-    $mutex.ReleaseMutex();$mutex.Dispose()
+    if($mutex){$mutex.ReleaseMutex();$mutex.Dispose()}
 }
 
